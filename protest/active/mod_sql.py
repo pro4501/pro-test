@@ -46,7 +46,7 @@ from random import randint
 import time
 from typing import Iterator, List, Optional, Tuple
 
-from protest.active.base import Attack, Mutator, Parameter, ParameterSituation, Payload
+from protest.active.base import Attack, Mutator, Parameter, ParameterSituation, Payload, random_string
 from protest.active.payloads import TIMESQL_PAYLOADS
 from protest.core.definitions import CONFIRMED, SQL_INJECTION
 from protest.core.evidence import around, excerpt
@@ -153,6 +153,28 @@ def _boolean_comment_values(separator: str, comment: str) -> Iterator[Payload]:
         yield Payload(payload, section=section, platform=platform, injected_suffix=payload[len("[VALUE]"):])
 
 
+def _boolean_like_and_values() -> Iterator[Payload]:
+    # The input sits inside LIKE '%...%'. Close the wildcard+quote, inject an AND condition, then reopen
+    # a matching '%'=' so the surrounding quotes stay balanced (no comment needed).
+    fmt = "[VALUE]%' AND {l}={r} AND '%'='"
+    for section, equal in ((True, True), (True, True), (False, False), (False, False)):
+        left = randint(10, 99)
+        right = left if equal else left + randint(10, 99)
+        payload = fmt.format(l=left, r=right)
+        yield Payload(payload, section=section, platform="like_and", injected_suffix=payload[len("[VALUE]"):])
+
+
+def _boolean_like_comment_values(comment: str) -> Iterator[Payload]:
+    # OR variant inside a LIKE pattern: close the wildcard+quote and comment out the trailing %'.
+    fmt = "[VALUE]%' OR {l}={r}{comment}"
+    platform = f"like_c_{comment}"
+    for section, equal in ((True, False), (True, False), (False, True), (False, True)):
+        left = randint(10, 99)
+        right = left if equal else left + randint(10, 99)
+        payload = fmt.format(l=left, r=right, comment=comment)
+        yield Payload(payload, section=section, platform=platform, injected_suffix=payload[len("[VALUE]"):])
+
+
 def generate_boolean_payloads(_request: Request, _parameter: Parameter) -> Iterator[Payload]:
     for parenthesis in (False, True):
         for separator in ("", "'", '"'):
@@ -160,6 +182,10 @@ def generate_boolean_payloads(_request: Request, _parameter: Parameter) -> Itera
     for separator in ("'", '"'):
         for comment in ("-- ", "#"):
             yield from _boolean_comment_values(separator, comment)
+    # LIKE '%...%' search contexts (e.g. a product/asset search box)
+    yield from _boolean_like_and_values()
+    for comment in ("-- ", "#"):
+        yield from _boolean_like_comment_values(comment)
 
 
 # ---------------------------------------------------------------------- query structure inference
@@ -171,6 +197,7 @@ QUERY_TEMPLATES = {
     "p_'": "SELECT ... FROM ... WHERE ({col} = '{value}')",
     'p_"': 'SELECT ... FROM ... WHERE ({col} = "{value}")',
     "p_numeric": "SELECT ... FROM ... WHERE ({col} = {value})",
+    "like": "SELECT ... FROM ... WHERE {col} LIKE '%{value}%'",
 }
 CONTEXT_LABELS = {
     "numeric": "your input is concatenated into the query without quotes (numeric context)",
@@ -179,11 +206,14 @@ CONTEXT_LABELS = {
     "p_'": "your input is placed inside single quotes, within parentheses",
     'p_"': "your input is placed inside double quotes, within parentheses",
     "p_numeric": "your input is concatenated without quotes, within parentheses",
+    "like": "your input is placed inside a LIKE pattern, between % wildcards",
 }
 
 
 def context_from_platform(platform: str) -> str:
     """Map a boolean payload family to a query context key."""
+    if platform.startswith("like"):
+        return "like"  # input lives inside LIKE '%...%'
     if platform.startswith("c_"):
         return platform.split("_")[1]  # OR-based variant, quote char only
     parenthesis = platform.startswith("p")
@@ -227,7 +257,86 @@ class ModuleSql(Attack):
 
     def attack(self, request: Request, response: Optional[Response] = None):
         vulnerable = self.error_based_attack(request)
+        self.union_based_attack(request, vulnerable)
         self.boolean_based_attack(request, vulnerable)
+
+    # UNION closers: how to break out of the original value before appending UNION SELECT, by context.
+    UNION_CLOSERS = {"numeric": "", "'": "'", '"': '"', "p_'": "')", 'p_"': '")', "p_numeric": ")"}
+
+    def _probe_request(self, request: Request, parameter: Parameter, template: str):
+        """Send one payload for a single parameter and return (mutated_request, response)."""
+        mutator = Mutator(methods=_situation_methods(parameter.situation), qs_inject=parameter.is_qs_injection,
+                          parameters=[parameter.name] if parameter.name else None)
+        for evil, _param, _payload in mutator.mutate(request, [Payload(template)]):
+            try:
+                return evil, self.send(evil)
+            except (RequestError, InvalidURL):
+                self.network_errors += 1
+                return None, None
+        return None, None
+
+    def union_based_attack(self, request: Request, vulnerable: set):
+        """Append a UNION SELECT and look for an injected marker reflected back in the page."""
+        # A fresh mutator: self.mutator's de-duplication cache is already populated by the error-based
+        # pass, so reusing it here would skip every parameter. Only enumerate parameters with it.
+        mutator = Mutator(
+            methods=("G" if self.do_get else "") + ("PF" if self.do_post else ""),
+            qs_inject=self.must_attack_query_string,
+            skip=(self.options.get("skipped_parameters") or set()) | vulnerable,
+        )
+        seen = set()
+        for _mutated, parameter, _payload in mutator.mutate(request, [Payload("[VALUE]")]):
+            name = parameter.display_name
+            if name in seen or name in vulnerable:
+                continue
+            seen.add(name)
+            if self._try_union(request, parameter):
+                vulnerable.add(name)
+
+    def _try_union(self, request: Request, parameter: Parameter) -> bool:
+        # The marker is split in two and joined by the database, so the only way the whole token appears in
+        # the response is if the DB executed our SELECT. Searching for the literal marker instead would false-
+        # positive on pages that simply echo the submitted parameter back (e.g. a search box value="...").
+        left, right = random_string("z", 5), random_string("q", 5)
+        marker = left + right
+        # concatenation operators by DBMS: || (SQLite, PostgreSQL, Oracle), CONCAT() (MySQL)
+        cell_exprs = (f"'{left}'||'{right}'", f"CONCAT('{left}','{right}')")
+        context = self.infer_context(request, parameter) if not parameter.is_qs_injection else ""
+        closers: List[str] = []
+        for closer in (self.UNION_CLOSERS.get(context), "'", "%'", "", '"', '%"', "')", "%')", ")"):
+            if closer is not None and closer not in closers:
+                closers.append(closer)
+        for closer in closers:
+            for cell in cell_exprs:
+                for columns in range(1, 11):
+                    fields = ",".join([cell] * columns)
+                    template = f"[VALUE]{closer} UNION SELECT {fields}-- "
+                    evil, resp = self._probe_request(request, parameter, template)
+                    if resp is None:
+                        return False
+                    if resp.is_server_error or marker not in resp.content:
+                        continue
+                    context_key = "like" if closer.startswith("%") else context
+                    evidence = (f"Appended a UNION SELECT with {columns} column(s). The database concatenated "
+                                f"{left!r} and {right!r} into {marker!r} and returned it in the page, so it "
+                                f"executed the grafted query (the token never appears whole in the request, so "
+                                f"this is not a reflected-input false positive).")
+                    query = describe_query(context_key, parameter.name, self.original_value(request, parameter),
+                                           f"{self.original_value(request, parameter)}{closer} UNION SELECT "
+                                           f"<data>-- ") if context_key in QUERY_TEMPLATES else ""
+                    if query:
+                        evidence += "\n" + query
+                    reproduced = self.reverify(evil, lambda r: marker in r.content)
+                    evidence += f"\nRe-verification: the token was {'returned again' if reproduced else 'NOT returned'} " \
+                                f"on a second request."
+                    self.add_critical(SQL_INJECTION, request=evil, parameter=parameter.display_name,
+                                      info=self.injection_message(f"SQL Injection (UNION based, {columns} columns)",
+                                                                  request.path, parameter),
+                                      response=resp,
+                                      payload=template.replace("[VALUE]", self.original_value(request, parameter)),
+                                      evidence=evidence, confidence=self.confidence_from(reproduced))
+                    return True
+        return False
 
     def _is_false_positive(self, request: Request) -> bool:
         try:
@@ -335,8 +444,14 @@ class ModuleSql(Attack):
             parameter = state["parameter"]
             evil, resp = trials[-1][0], trials[-1][1]
             lines = [f"Normal page: HTTP {good_status} \"{good_text[:100]}\""]
+            # In OR families, section==True marks the payload whose condition is FALSE (page unchanged);
+            # in AND families, section==True marks the payload whose condition is TRUE. Label by the real
+            # SQL condition, not by whether the page happened to match the baseline.
+            session = state["session"] or ""
+            or_family = session.startswith("c_") or session.startswith("like_c_")
             for payload, trial_resp, text in trials:
-                kind = "TRUE " if payload.section else "FALSE"
+                condition_true = (not payload.section) if or_family else payload.section
+                kind = "TRUE " if condition_true else "FALSE"
                 outcome = "same page as normal" if payload.section else "different page"
                 lines.append(f"{kind} condition {payload.payload!r} -> {outcome}: HTTP {trial_resp.status} "
                              f"\"{text[:100]}\"")

